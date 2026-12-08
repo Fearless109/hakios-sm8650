@@ -23,8 +23,10 @@
  *
  * Not here yet: interrupts (waiting is asking again five times a millisecond), more than one
  * program's worth of care (every client's buffers are in the one address space; a client that
- * goes takes its own away), recovery of a GPU that has stopped answering (it is reported, see
- * hakios_gpu_report(), and stays stopped), fences and buffers as file descriptors.
+ * goes takes its own away), fences and buffers as file descriptors. A GPU that has stopped
+ * answering is reported (hakios_gpu_report(), the command buffers it stopped in dumped) and,
+ * with boot-arg gpu_recover=1, reset and started again (hakios_gpu_recover()) instead of ending
+ * the run.
  */
 
 #include <IOKit/IOLib.h>
@@ -61,6 +63,8 @@ bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
+int hakios_gpu_recover(void);              /* a core that has stopped: reset and started again, if asked */
+void hakios_gpu_dcvs(void);                /* one DCVS tick: the speed follows the load (gpu_dcvs=1) */
 void hakios_gpu_stop(void);
 
 void HakiosGPUStart(void);
@@ -214,9 +218,17 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
+	/*
+	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
+	 * and its SMMU context say is put down, and then, with boot-arg gpu_recover=1, the core is
+	 * reset and started again, which gives up the submission that hung and leaves later ones
+	 * the core's own. Without that -- or if it does not work -- nothing is waited for again in
+	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
+	 * wait has failed, and says so: the submission did not finish.
+	 */
 	if (milliseconds >= 1000 && !gGPUReported) {
-		gGPUReported = true;
 		hakios_gpu_report("no answer");
+		gGPUReported = !hakios_gpu_recover();
 	}
 	return false;
 }
@@ -1098,8 +1110,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	reap();
 	if (request->fence == 0 && !gGPUReported) {
-		gGPUReported = true;
 		hakios_gpu_report("the ring is full");
+		gGPUReported = !hakios_gpu_recover();
 	}
 	if (fSubmits++ < 4) {
 		/* (addresses and words are only set up to `count`: with no command buffer among the commands, the first would be stack garbage) */
@@ -1124,6 +1136,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		uint64_t making;
 
 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
+		hakios_gpu_dcvs();                    /* one DCVS tick: the speed follows the load (gpu_dcvs=1) */
 		IOLog("HakiosGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
 		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
 		IOLog("HakiosGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "

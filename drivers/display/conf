@@ -1,0 +1,12 @@
+# devices/shennong/drivers/display/conf: the display of the Xiaomi 14 Pro (SM8650 "pineapple").
+# The panel is brought up by the phone's UEFI and left running; this driver is what talks to it
+# from XNU: the DSI command path, the panel's refresh timing (fb_panel_hz) and the brightness
+# Darwin sets (bright=). It replaces nothing -- the kernel has no other shennong display driver --
+# so default n, and a defconfig names it only for shennong.
+
+driver DISPLAY_S
+	file    iokit/Kernel/hakios.display_shennong.cpp iokitcpp
+	default n
+	help    the panel's commands over the DSI controller: its refresh timing (fb_panel_hz=120|60, the
+	help    device tree's timing-switch commands) and its brightness as Darwin's AppleARMBacklight
+	help    sets it (bright=1: DCS 0x51, from the slider and the fades)

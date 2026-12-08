@@ -1,0 +1,12 @@
+# devices/shennong/drivers/cdsp/conf: the compute DSP ("cdsp", Turing/NSP) of the Xiaomi 14 Pro (SM8650).
+# It is not on the application processor: remoteproc-cdsp@32300000 brings it up (PAS 18, its device
+# tree 0x25), GLINK links it (items 478-480 of our partition with it), and QRTR speaks to it on the
+# channel "IPCRTR". default n: nothing but shennong has this DSP.
+
+driver CDSP_S
+	file    bsd/dev/hakios.cdsp_shennong.c
+	default n
+	help    the compute DSP (Turing/NSP) woken step by step (cdsp=N, cdsp_step=N), linked over GLINK
+	help    and spoken to on QRTR: a hello both ways and the services it tells of. Exports a QRTR
+	help    transport to other drivers (sys/hakios.cdsp.h: hakios_cdsp_qrtr_port/service/send). Needs
+	help    the phone's cdsp.mdt/cdsp.bNN/cdsp_dtb.* (fw-cdsp/; devices/shennong/pull-firmware.sh).

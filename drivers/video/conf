@@ -1,0 +1,12 @@
+# devices/shennong/drivers/video/conf: the video codec of the Xiaomi 14 Pro (SM8650).
+# default n: nothing but shennong has this codec, and the driver is written for it.
+
+driver VIDEO_S
+	file    bsd/dev/hakios.video_shennong.c
+	default n
+	help    the Qualcomm Iris (VPU 3.3) video codec at vidc@aa00000 woken step by step (video=N):
+	help    PLL0, the MVS0/MVS0C domains and clocks, the codec's presets, and the SMMU context
+	help    its firmware's queues share; vpu33_4v.mbn handed to TrustZone (PAS 9), the
+	help    controller's boot, SYSTEM_INIT and the image's version, and ten synthetic 4K HEVC
+	help    frames into /private/var/mobile/Media/video-test.hevc. /dev/hakios-video's sessions for
+	help    iOS are the next slice. The firmware (vpu33_4v.mbn) is in fw-video/.

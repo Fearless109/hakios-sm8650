@@ -1,0 +1,9 @@
+# devices/shennong/drivers/thermal/conf: the thermal mitigation executor of the Xiaomi 14 Pro (SM8650).
+# default n: built only where a defconfig names it (shennong does, devices/shennong/configs/shennong.config).
+
+driver THERMAL_S
+	file    bsd/dev/hakios.thermal_shennong.c
+	default n
+	help    the executor behind therm_clamp=1: it reads the temperatures drivers/power/hakios.thermal.c
+	help    collects, clamps the four EPSS CPU groups of the SM8650 to a row below a frequency cap that
+	help    follows the hottest sensor, and takes a budget from the battery's temperature

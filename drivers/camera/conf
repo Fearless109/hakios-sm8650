@@ -11,5 +11,5 @@ driver CAMERA_S
 driver TORCH_S
 	file    bsd/dev/hakios.torch_shennong.c
 	default n
-	help    the flashlight (torch=N): the PMIC flash LED of the PM8550B, over the SPMI arbiter.
-	help    The reference phone has a PM8350C flash module (HAKIOS_TORCH) instead
+	help    the flashlight (torch=N): the PMIC flash LED of the PM8550 (SPMI slave 1), over the
+	help    SPMI arbiter. The reference phone has a PM8350C flash module (HAKIOS_TORCH) instead

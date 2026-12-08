@@ -40,6 +40,25 @@ adb pull /vendor/firmware_mnt/image/kiwi fw-wifi/kiwi >/dev/null 2>&1 || true
 echo "pull-firmware.sh: fw-wifi: $(ls -1 fw-wifi | wc -l | tr -d ' ') files (amss, not wpss)"
 # Audio DSP + battery: HyperOS has adsp.mdt + b00-b54 (54 files)
 pull fw-audio /vendor/firmware_mnt/image/adsp.mdt $(adb shell "ls /vendor/firmware_mnt/image/adsp.b* 2>/dev/null" | tr ' ' '\n' | grep -E 'adsp\.b[0-9]+$' | tr -d '\r')
+# ... and the DSP's device tree image (PAS id 0x24, q6_adsp_dtb_region): adsp_dtb.mdt + adsp_dtb.b*
+pull fw-audio /vendor/firmware_mnt/image/adsp_dtb.mdt $(adb shell "ls /vendor/firmware_mnt/image/adsp_dtb.b* 2>/dev/null" | tr ' ' '\n' | grep -E 'adsp_dtb\.b[0-9]+$' | tr -d '\r')
+# ... and the audio domain's ("audiopd") files, which the DSP asks for over FastRPC (sound_rpc=1;
+# devices/shennong/drivers/audio/hakios.audiorpc_shennong.c serves them out of fw/audio.tar of the
+# small image). From Android: /vendor/lib/rfsa/adsp (and the like).
+# The DSP opens them by their full names, so the tar's are the same without the leading '/'
+# ("vendor/lib/rfsa/adsp/..."), in ustar: the kernel's tar reader knows no GNU long names.
+# userland/build.sh copies fw-audio/audio.tar into the image as fw/audio.tar.
+rm -rf fw-audio/stage fw-audio/audio.tar
+mkdir -p fw-audio/stage/vendor/lib/rfsa
+adb pull /vendor/lib/rfsa/adsp fw-audio/stage/vendor/lib/rfsa/ >/dev/null 2>&1 ||
+	echo "pull-firmware.sh: /vendor/lib/rfsa/adsp: not on the phone (adb root?)"
+if [ -n "$(find fw-audio/stage -type f | head -n 1)" ]; then
+	tar --format=ustar -C fw-audio/stage -cf fw-audio/audio.tar vendor
+	echo "pull-firmware.sh: fw-audio/audio.tar: $(tar -tf fw-audio/audio.tar | wc -l | tr -d ' ') entries, $(du -h fw-audio/audio.tar | cut -f1)"
+else
+	echo "pull-firmware.sh: fw-audio/audio.tar: nothing pulled, not made"
+fi
+rm -rf fw-audio/stage
 # Modem: HyperOS modem is at /vendor/modem_firmware/image/modem.* (54 files) - NOT firmware_mnt
 pull fw-modem $(adb shell "ls /vendor/modem_firmware/image/modem.* 2>/dev/null" | tr ' ' '\n' | grep -E 'modem\.(mdt|b[0-9]+)$' | tr -d '\r')
 pull fw-modem $(adb shell "ls /vendor/modem_firmware/image/modem_dtb.* 2>/dev/null" | tr ' ' '\n' | grep -E 'modem_dtb\.(mdt|b[0-9]+)$' | tr -d '\r')
@@ -47,4 +66,25 @@ mkdir -p fw-modem/image && adb pull /vendor/modem_firmware/image fw-modem/ >/dev
 # Cameras (the CCI sensors' tables, pulled by the sensor names the kernels use; on HyperOS
 # they live in /odm/lib64/camera, with /vendor/lib64/camera holding only symlinks there)
 pull fw-camera $(adb shell ls /odm/lib64/camera/com.qti.sensormodule.shennong_*.bin /odm/lib64/camera/com.qti.tuned.shennong_*.bin /vendor/lib64/camera/com.qti.sensormodule.shennong_*.bin /vendor/lib64/camera/com.qti.tuned.shennong_*.bin 2>/dev/null | tr -d '\r')
+# Sensors: the registry and the chips' configuration, which the DSP's sensors' framework reads from
+# the application processor over FastRPC (snsrpc=N; devices/shennong/drivers/sensors/
+# hakios.snsrpc_shennong.c serves them out of fw/sns.tar of the small image). From Android:
+#   /mnt/vendor/persist/sensors   the registry (the persist partition: adb needs root to read it)
+#   /vendor/etc/sensors         the chips' configuration, the framework's json and its tables
+# The DSP opens them by their full names, so the tar's are the same without the leading '/'
+# ("mnt/vendor/persist/sensors/...", "vendor/etc/sensors/..."), in ustar: the kernel's tar reader
+# knows no GNU long names. userland/build.sh copies fw-sensors/sns.tar into the image as fw/sns.tar.
+rm -rf fw-sensors/stage fw-sensors/sns.tar
+mkdir -p fw-sensors/stage/mnt/vendor/persist fw-sensors/stage/vendor/etc
+adb pull /mnt/vendor/persist/sensors fw-sensors/stage/mnt/vendor/persist/ >/dev/null 2>&1 ||
+	echo "pull-firmware.sh: /mnt/vendor/persist/sensors: not on the phone (adb root?)"
+adb pull /vendor/etc/sensors fw-sensors/stage/vendor/etc/ >/dev/null 2>&1 ||
+	echo "pull-firmware.sh: /vendor/etc/sensors: not on the phone"
+if [ -n "$(find fw-sensors/stage -type f | head -n 1)" ]; then
+	tar --format=ustar -C fw-sensors/stage -cf fw-sensors/sns.tar mnt vendor
+	echo "pull-firmware.sh: fw-sensors/sns.tar: $(tar -tf fw-sensors/sns.tar | wc -l | tr -d ' ') entries, $(du -h fw-sensors/sns.tar | cut -f1)"
+else
+	echo "pull-firmware.sh: fw-sensors/sns.tar: nothing pulled, not made"
+fi
+rm -rf fw-sensors/stage
 echo "pull-firmware.sh: done; Wi-Fi also wants fw-wifi/mac (the radio's address) and fw-wifi/network (the network's name and passphrase)"

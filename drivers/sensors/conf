@@ -1,0 +1,12 @@
+# devices/shennong/drivers/sensors/conf: the sensors of the Xiaomi 14 Pro (SM8650).
+# They are not on the application processor: the audio DSP's sensors' framework owns them, and
+# this driver is its QMI client (hakios.sensors_shennong.c) and the file service it reads its
+# registry through (hakios.snsrpc_shennong.c). default n: nothing but shennong has this DSP.
+
+driver SENSORS_S
+	file    bsd/dev/hakios.sensors_shennong.c
+	file    bsd/dev/hakios.snsrpc_shennong.c
+	default n
+	help    the accelerometer, gyroscope, ambient light and proximity sensors, from the audio
+	help    DSP's sensors' framework (gyro=N, als_hz=N; snsrpc=N serves it its files). The samples
+	help    reach user space on /dev/hakios-motion and as kern.hakios.als_mlux / kern.hakios.prox

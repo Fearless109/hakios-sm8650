@@ -1,11 +1,37 @@
-# devices/shennong/drivers/audio/conf: the speakers of the Xiaomi 14 Pro (SM8650).
-# Provides the same hakios_speaker_* interface the sound driver calls (HAKIOS_SOUND requires a
-# speaker driver; the checker accepts SPEAKER_S in its place: tools/hakios-config.py).
-# default n: it replaces the common SPEAKER (same interface), so it is built only where a
-# defconfig names it (shennong.config); every other phone would carry it and never use it.
+# devices/shennong/drivers/audio/conf: the audio path of the Xiaomi 14 Pro (SM8650): its speakers, and the
+# audio DSP's audio path that feeds them. SOUND_S replaces the common SOUND (the hakios_sound_shennong_dsp_up()/
+# _dsp_gone() hooks the ADSP driver calls, AudioReach/GPR instead of redwood's APR/ASM/ADM/AFE); AUDIORPC_S is
+# its audio domain ("audiopd") over FastRPC; MIC_S replaces the common MIC (the WCD9395 codec over SoundWire, the
+# recording graph in the speakers' shared memory). SPEAKER_S provides the same hakios_speaker_* interface the sound
+# driver calls (the checker accepts SPEAKER_S in SOUND's place: tools/hakios-config.py).
+# default n: each replaces a common driver of the same interface, so each is built only where a defconfig names
+# it (shennong.config); every other phone would carry it and never use it.
 
 driver SPEAKER_S
 	file    bsd/dev/hakios.speaker_shennong.c
 	default n
-	help    the speakers: WCD939x codec + WSA macros over SoundWire behind the LPASS audio DSP
-	help    (sound=N). The reference phone has two I2C amplifiers (HAKIOS_SPEAKER) instead
+	help    the speakers: two CS35L43 amplifiers on I2C (QUP2 SE0) fed by the LPASS audio DSP's
+	help    TDM (sound=N). The reference phone has two Awinic I2C amplifiers (HAKIOS_SPEAKER) instead
+
+driver SOUND_S
+	file    bsd/dev/hakios.sound_shennong.c
+	default n
+	requires ADSP SPEAKER_S
+	help    the sound (sound=N): the TDM interface to the amplifiers, the graph of AudioReach that plays what
+	help    iOS writes, the audio domain's heap and "audiopd", and the sink of /dev/hakios-audio. Needs the
+	help    speakers (SPEAKER_S) and the DSP's GPR (ADSP)
+
+driver AUDIORPC_S
+	file    bsd/dev/hakios.audiorpc_shennong.c
+	default n
+	requires ADSP SOUND_S
+	help    the audio domain ("audiopd") made with its heap and served its files over FastRPC (fw/audio.tar),
+	help    as Android's audioadsprpcd does; started by SOUND_S (sound_rpc=1)
+
+driver MIC_S
+	file    bsd/dev/hakios.mic_shennong.c
+	default n
+	requires ADSP SOUND_S
+	help    the microphones (mic=N): the WCD9395 codec over SoundWire, the TX macro's decimators and the DSP's
+	help    recording graph, in the speakers' shared memory; /dev/hakios-mic for iOS (mic=4). Needs SOUND_S
+	help    (sound=4): its shared memory and APM path

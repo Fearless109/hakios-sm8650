@@ -1,0 +1,12 @@
+# devices/shennong/drivers/wifi/conf: the Wi-Fi of the Xiaomi 14 Pro (SM8650): a WCN7850 ("kiwi") on PCIe0.
+# Its own driver, not the common WIFI (which is the WCN6750 on a WPSS): the radio is a PCIe device, its firmware
+# is loaded over MHI, and Linux's ath12k runs on it through wifi/lx12. The common WIFI is still built for the
+# layer it holds (hakios.lx.c, the station, Apple80211); this driver supplies the radio's own side.
+
+driver WLAN_S
+	file    bsd/dev/hakios.wlan_shennong.c
+	requires WIFI QMI
+	default n
+	help    the WCN7850 on PCIe0, step by step (wlan=N): supplies, PCIe link, SMMU, MHI, the firmware over
+	help    BHI/BHIe, QRTR and WLFW; wlan_driver=1 hands the radio to ath12k (tools/mk-ath12k.sh, wifi/lx12).
+	help    Needs fw-wifi/ (amss20.bin, board files, regdb, phy_ucode20.elf) from your own phone

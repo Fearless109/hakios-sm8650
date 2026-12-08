@@ -479,7 +479,7 @@ round(void)
 		temp_c = ntc_mdec(therm_mv) / 1000;
 	}
 	if (vbat_mv > 0) {
-		soc = soc_of(vbat_mv, chg_fv_mv > 0 ? chg_fv_mv : 4400);
+		soc = soc_of(vbat_mv, chg_fv_mv > 0 ? chg_fv_mv : 4260);   /* (shennong's float voltage, measured against Android: 4260 mV) */
 	}
 	chg_vbat_mv = vbat_mv;
 	chg_temp_c = temp_c;

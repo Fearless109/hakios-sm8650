@@ -13,26 +13,34 @@
  *            into the "always on" processor's command slots, as the Goodix driver's supply does).
  *            If the IOVDD request fails the driver says so and goes on: with only AVDD the chip
  *            may still report.
- *   clocks   the GENI SE's clocks by vote in the global clock controller (gcc@100000) and the QUP1
- *            AHBs; the SE clock source is set to the requested SPI rate.
+ *   SPI      the four pins driven by hand in mode 0 -- the serial engine is not used, so no
+ *            clocks are needed. Between two transfers the chip needs a moment to get its next
+ *            bytes ready (boot-arg syna_gap_us, 200 us), and chip select goes low a few
+ *            microseconds before the first clock edge; without the pause a transfer that follows
+ *            the one before within microseconds gets whatever was left in the chip's shift
+ *            register.
  *   pins     MISO GPIO48, MOSI GPIO49, CLK GPIO50, CS GPIO51 to the serial engine (QUP1 SE4,
  *            function qup1_se4_l0..l3), plus the chip's INT GPIO162 and RESET GPIO161
  *            (synaptics,irq-gpio / synaptics,reset-gpio in the phone's tree).
- *   SPI      the serial engine (GENI) in FIFO mode, polled; on failure the same four pins driven
- *            by hand at a lower rate.
  *   chip     reset, then TCM identify (product/firmware), then read the touch-data packets when
- *            the IRQ line signals; each packet's touches are posted as samples.
+ *            the IRQ line signals; each packet's touches are posted as samples. A message that
+ *            would not end, or an identify report in the middle of a run, resets the chip and
+ *            brings it up again. A report that floods (more than 30 a second, not touches) is
+ *            turned off (syna_keep=1: left on).
  * No interrupt is used: a thread looks at the interrupt line 125 times a second (boot-arg
  * touch_poll_us=N: every N microseconds instead of 8000).
  *
- * Register layouts: Linux drivers/spi/spi-geni-qcom.c (GENI), drivers/clk/qcom/gcc-sm8650.c
- * (QUP1 wrap1 S4: cmd_rcgr 0x183c8, branch at 0x183bc, vote 0x52008 bit 26), pinctrl-sm8650
- * (GPIO numbers above), synaptics_tcm_over_spi (TCM command/response), and the phone's own device
- * tree (spi@a90000, synaptics_tcm@0: resolution 0x5a0 x 0xc80, reset/irq GPIOs, firmware name).
+ * Other boot-args: syna_flip=1 mirrors left-right, 2 top-bottom, 3 both; syna_swap=1 swaps the
+ * axes; syna_dump=N prints the first N messages in hex; syna_keep=1 leaves the flooding reports
+ * on; syna_gap_us=N sets the pause between transfers.
  *
- * Status: written for shennong, not yet run on the phone (the port's device.conf says partial).
- * The TCM report parse (packet lengths, coordinate scale for the 1440x3200 panel) follows the
- * vendor driver; it must be confirmed against a running chip before touches are believed.
+ * Register layouts: pinctrl-sm8650 (GPIO numbers above), synaptics_tcm_over_spi
+ * (TCM command/response), and the phone's own device tree (spi@a90000, synaptics_tcm@0:
+ * resolution 0x5a0 x 0xc80 with super-resolution-factor 100, reset/irq GPIOs, firmware name).
+ *
+ * Status: taps reach the input system; the TCM report parse (packet lengths, coordinate scale
+ * for the 1440x3200 panel, super-resolution) follows the vendor driver and this phone's
+ * reference driver.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -52,7 +60,20 @@ extern kern_return_t thread_terminate(thread_t thread);
 /* RPMh's sequencer lock (shared with the Goodix, ADSP, Wi-Fi and modem drivers) */
 extern lck_mtx_t hakios_rsc_lock;
 
-static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+/* the thermal governor's touch boost (drivers/power/hakios.thermal.c): called on every finger
+ * report, so that what a touch starts does not wait for the speeds to climb */
+extern void hakios_touch_boost(void);
+
+static uint64_t
+micros_now(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000;
+}
+
+static vm_offset_t tlmm, rsc, cmd_db;
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -323,15 +344,27 @@ bb_pause(void)
 /* mode 0/MSB first/CS active-low, like HoujiTouchGpio.h gg_transfer */
 static unsigned bb_swap;      /* try MISO/MOSI swapped (goodix tries both data pins) */
 
+/*
+ * The chip stages its next bytes only after chip select has gone high: a transfer that follows the
+ * one before within microseconds gets whatever was left in its shift register (seen on the phone:
+ * a continued read that began "01 ff" instead of "a5 03", and a correct one when the same read came
+ * 200 us later). Linux's SPI framework leaves tens of microseconds between transfers anyway; here
+ * the gap is explicit (boot-arg syna_gap_us), and chip select goes low a few microseconds before
+ * the first clock edge, which the eight reads of it let reach the pins.
+ */
+static uint32_t gap_us = 200;           /* boot-arg syna_gap_us */
+
 static void
 bb_xfer(const uint8_t *tx, uint8_t *rx, unsigned n)
 {
 	unsigned out_pin = bb_swap ? PIN_MISO : PIN_MOSI;
 	unsigned in_pin = bb_swap ? PIN_MOSI : PIN_MISO;
 
-	gpio_set(PIN_CLK, false);
+	sleep_us(gap_us);
 	gpio_set(PIN_CS, false);
-	bb_pause();
+	for (int i = 0; i < 8; i++) {
+		(void)gpio_get(PIN_CS);
+	}
 	for (unsigned i = 0; i < n; i++) {
 		uint8_t out = tx ? tx[i] : 0xff, in = 0;
 
@@ -352,38 +385,101 @@ bb_xfer(const uint8_t *tx, uint8_t *rx, unsigned n)
 }
 
 #define GW_MAX  512
+#define SYN_CHUNK  256        /* payload bytes per continued read */
 
-/* read one TouchCom message; returns 0 ok, else houji gw_read error code */
+/* predictive reading (the vendor drivers' PREDICTIVE_READING): the first read is as long as the
+ * last message was, so most come in one; the rest by continued reads */
+#define MIN_READ_LENGTH  9    /* a header plus a little of what follows it */
+#define MAX_PREDICTED    160  /* a first read longer than a touch report costs more than it saves */
+
+static uint8_t gw_msg[GW_MAX + 8], gw_chunk[2 + SYN_CHUNK];
+static uint32_t gw_read_length = MIN_READ_LENGTH;
+static bool gw_lost;              /* a message that would not end: the chip wants a reset */
+static uint32_t dump;             /* boot-arg syna_dump: messages still to print in hex */
+
+/* The rest of a message left half-read: read on until the chip pads with 5A. */
+static void
+gw_drain(void)
+{
+	for (int i = 0; i < 16; i++) {
+		bool ended = true;
+
+		bb_xfer(NULL, gw_chunk, sizeof(gw_chunk));
+		if (gw_chunk[0] != 0xa5 || gw_chunk[1] != 3)
+			return;
+		for (uint32_t j = sizeof(gw_chunk) - 8; j < sizeof(gw_chunk); j++)
+			ended &= gw_chunk[j] == 0x5a;
+		if (ended)
+			return;
+	}
+	printf("synaptics: a message that does not end\n");
+	hakios_tl("tl: synaptics a message that does not end\n");
+	gw_lost = true;
+}
+
+/* read one TouchCom message; returns 0 ok, 2 nothing that looks like one, 11 a message that would
+ * not end, else an error */
 static int
 gw_read(uint8_t *code, uint8_t *data, unsigned *size)
 {
-	uint8_t h[4], tail[GW_MAX + 7];
+	uint32_t n, total, at;
 
-	bb_xfer(NULL, h, 4);
-	if (h[0] != 0xa5)
-		return 2;
-	*code = h[1];
 	*size = 0;
-	if (h[1] == 0 || h[1] == 2 || h[1] == 0xff)
-		return 0;
-	if (h[1] == 3)
-		return 3;
-	unsigned n = h[2] | (unsigned)h[3] << 8;
+	bb_xfer(NULL, gw_msg, gw_read_length);
+	if (gw_msg[0] != 0xa5)
+		return 2;
+	*code = gw_msg[1];
+	n = gw_msg[2] | (uint32_t)gw_msg[3] << 8;
 	if (n > GW_MAX)
 		return 3;
-	if (n) {
-		sleep_ms(1);      /* let the chip stage the continued read */
-		bb_xfer(NULL, tail, n + 7);
-		if (tail[0] != 0xa5 || tail[1] != 3) {
-			hakios_tl("tl: synaptics tail %02x %02x %02x %02x %02x %02x (n=%u)\n",
-			    tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], n);
+	if (*code == 0 || *code == 2 || *code == 0xff)
+		return 0;               /* nothing waiting */
+	if (*code == 3) {           /* out of step: the rest of an earlier message; read it away */
+		gw_drain();
+		return gw_lost ? 11 : 2;
+	}
+	/*
+	 * What the first transfer did not bring: payload and padding, in chunks; what does not fit
+	 * the buffer is read and dropped. The padding byte alone is not read at all (neither do
+	 * the vendor drivers: the chip would take the read for a new message).
+	 */
+	total = 4 + n + 5;
+	at = gw_read_length;
+	while (at < total) {
+		uint32_t n2 = total - at > SYN_CHUNK ? SYN_CHUNK : total - at;
+
+		if (n2 == 1) {
+			gw_msg[at] = 0x5a;
+			at++;
+			continue;
+		}
+		bb_xfer(NULL, gw_chunk, 2 + n2);
+		if (gw_chunk[0] != 0xa5 || gw_chunk[1] != 3) {
+			hakios_tl("tl: synaptics continued read of %02x (%u bytes, at %u) began %02x %02x\n",
+			    *code, n, at, gw_chunk[0], gw_chunk[1]);
 			return 5;
 		}
-		for (unsigned i = n + 2; i < n + 7; i++)
-			if (tail[i] != 0x5a)
-				return 6;
-		memcpy(data, tail + 2, n);
-		*size = n;
+		for (uint32_t i = 0; i < n2 && at + i < total; i++)
+			if (at + i < sizeof(gw_msg))
+				gw_msg[at + i] = gw_chunk[2 + i];
+		at += n2;
+	}
+	for (unsigned i = 4 + n; i < total; i++)
+		if (gw_msg[i] != 0x5a)
+			return 6;
+	if (n)
+		memcpy(data, gw_msg + 4, n);
+	*size = n;
+	gw_read_length = total < MIN_READ_LENGTH ? MIN_READ_LENGTH :
+	    total > MAX_PREDICTED ? MAX_PREDICTED : total;
+	if (dump) {
+		char line[3 * 48 + 8];
+		uint32_t k = n < 48 ? n : 48, at2 = 0;
+
+		dump--;
+		for (uint32_t i = 0; i < k; i++)
+			at2 += (uint32_t)snprintf(line + at2, sizeof(line) - at2, "%02x ", gw_msg[4 + i]);
+		printf("synaptics: message %02x (%u bytes): %s%s\n", *code, n, line, n > k ? "..." : "");
 	}
 	return 0;
 }
@@ -406,7 +502,7 @@ gw_command(uint8_t cmd, const uint8_t *pl, unsigned n, uint8_t *code, uint8_t *d
 		sleep_ms(10);
 		int e = gw_read(code, data, size);
 
-		if (e)
+		if (e && e != 2)     /* 2: nothing that looks like a message yet; keep waiting */
 			return e;
 		if (*code == 1 || (cmd == 2 && *code == 0x10))
 			return 0;
@@ -417,126 +513,7 @@ gw_command(uint8_t cmd, const uint8_t *pl, unsigned n, uint8_t *code, uint8_t *d
 	return 10;
 }
 
-/* ---- clocks (GCC, gcc@100000; SM8650 gcc-sm8650.c) --------------------------------------------- */
-
-#define GCC_PHYS                0x100000UL
-#define GCC_SIZE                0x200000UL
-#define GCC_VOTE                (gcc + 0x52008)         /* the application processor's votes */
-#define GCC_QUP1_M_AHB_CBCR     (gcc + 0x18004)         /* QUP1 master AHB; verify on hardware (SC7280 offsets) */
-#define GCC_QUP1_S_AHB_CBCR     (gcc + 0x18008)         /* QUP1 slave AHB; verify on hardware (SC7280 offsets) */
-#define GCC_QUP1_S4_CBCR        (gcc + 0x183bc)         /* wrap1_s4_clk branch (halt); vote bit 26 */
-#define GCC_QUP1_S4_CMD         (gcc + 0x183c8)         /* wrap1_s4_clk_src cmd_rcgr */
-#define GCC_QUP1_S4_CFG         (gcc + 0x183cc)         /* +4: source and divider */
-#define CBCR_ENABLE             (1u << 0)
-#define CBCR_OFF                (1u << 31)
-
-/* ---- SPI through the serial engine (GENI, se_phys 0xa90000: spi@a90000 of QUP1 SE4) --------------- */
-
-#define SE_PHYS                 0xa90000UL
-#define SE_SIZE                 0x4000UL
-#define GENI_FORCE_DEFAULT      (se + 0x020)
-#define GENI_OUTPUT_CTRL        (se + 0x024)
-#define GENI_CGC_CTRL           (se + 0x028)
-#define GENI_STATUS             (se + 0x040)
-#define GENI_SER_M_CLK_CFG      (se + 0x048)
-#define GENI_IF_DISABLE_RO      (se + 0x064)
-#define GENI_FW_REVISION_RO     (se + 0x068)
-#define GENI_CLK_SEL            (se + 0x07c)
-#define GENI_BYTE_GRAN          (se + 0x254)
-#define GENI_DMA_MODE_EN        (se + 0x258)
-#define GENI_TX_PACKING_CFG0    (se + 0x260)
-#define GENI_TX_PACKING_CFG1    (se + 0x264)
-#define GENI_RX_PACKING_CFG0    (se + 0x284)
-#define GENI_RX_PACKING_CFG1    (se + 0x288)
-#define GENI_M_CMD0             (se + 0x600)
-#define GENI_M_CMD_CTRL         (se + 0x604)
-#define GENI_M_IRQ_STATUS       (se + 0x610)
-#define GENI_M_IRQ_EN           (se + 0x614)
-#define GENI_M_IRQ_CLEAR        (se + 0x618)
-#define GENI_S_IRQ_CLEAR        (se + 0x648)
-#define GENI_TX_FIFO            (se + 0x700)
-#define GENI_RX_FIFO            (se + 0x780)
-
-/* TCM over SPI (synaptics_tcm_over_spi: commands are packets; the response carries the data). */
-#define TCM_READ_SIZE           30
-#define PANEL_MAX_X             0x5a0u             /* synaptics,max-x (1440) */
-#define PANEL_MAX_Y             0xc80u             /* synaptics,max-y (3200) */
-
-static bool touch_ready;
-
-static void
-spi_geni_start(void)
-{
-	wr(GENI_FORCE_DEFAULT, 0);
-	wr(GENI_OUTPUT_CTRL, 0);
-	wr(GENI_CGC_CTRL, 0);
-	wr(GENI_IF_DISABLE_RO, 0);
-	wr(GENI_BYTE_GRAN, 0x38);            /* 7 bytes per word, as the reference driver uses */
-	wr(GENI_TX_PACKING_CFG0, 0xfe);
-	wr(GENI_TX_PACKING_CFG1, 0x3f);
-	wr(GENI_RX_PACKING_CFG0, 0xfe);
-	wr(GENI_RX_PACKING_CFG1, 0x3f);
-	wr(GENI_DMA_MODE_EN, 0);
-	sleep_us(100);
-}
-
-/* One SPI transfer through the GENI FIFO (polled). Returns false if the engine did not finish. */
-static bool
-spi_geni_transfer(const uint8_t *tx, uint8_t *rx, unsigned length, uint32_t spi_hz)
-{
-	uint32_t words = (length + 3) / 4;
-
-	(void)spi_hz;
-	wr(GENI_M_CMD0, 0x1c00000 | (words - 1) << 24);   /* TX_CMD0: SPI TX */
-	for (uint32_t i = 0; i < words; i++) {
-		uint32_t w = 0;
-		for (unsigned b = 0; b < 4 && i * 4 + b < length; b++)
-			w |= (uint32_t)tx[i * 4 + b] << (8 * b);
-		wr(GENI_TX_FIFO, w);
-	}
-	wr(GENI_M_CMD_CTRL, 0);
-	for (unsigned t = 0; t < 1000; t++) {
-		if (!(rd(GENI_STATUS) & 1)) break;
-		sleep_us(10);
-	}
-	if (rd(GENI_STATUS) & 1)
-		return false;
-	return true;
-}
-
-static uint32_t poll_us = 8000;
-static uint32_t latency;
-
-static void
-touch_thread(__unused void *parameter, __unused wait_result_t result)
-{
-	uint8_t tx[TCM_READ_SIZE], rx[TCM_READ_SIZE];
-
-	while (true) {
-		if (!gpio_get(PIN_INT)) {
-			/* the chip has a report: read one packet and post its touches */
-			memset(tx, 0xff, sizeof(tx));
-			if (spi_geni_transfer(tx, rx, TCM_READ_SIZE, 0)) {
-				/* parse: vendor TCM report (two 16-bit coords per touch in the payload):
-				 * confirm the layout against the running chip before trusting it */
-				for (unsigned slot = 0; slot < 2; slot++) {
-					unsigned off = 4 + slot * 6;
-					uint32_t x = rx[off] | (uint32_t)rx[off + 1] << 8;
-					uint32_t y = rx[off + 2] | (uint32_t)rx[off + 3] << 8;
-					uint8_t pressure = rx[off + 4];
-					if (x > PANEL_MAX_X || y > PANEL_MAX_Y || pressure == 0)
-						continue;
-					hakios_touch_post(HAKIOS_TOUCH_MOVE, slot,
-					    x * 65535u / PANEL_MAX_X, y * 65535u / PANEL_MAX_Y);
-				}
-			}
-		}
-		if (latency)
-			hakios_tl("tl: s seen %llu\n", (unsigned long long)mach_absolute_time());
-		sleep_us(poll_us);
-	}
-	thread_terminate(current_thread());
-}
+static uint32_t poll_us = 8000;         /* boot-arg touch_poll_us */
 
 /* ---- TouchCom report decoder + HID worker (pandora tc_bits style) ------------------ */
 
@@ -545,6 +522,11 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 static uint8_t syn_config[256];
 static unsigned syn_config_len;
 static unsigned syn_max_x = 1439, syn_max_y = 3199, syn_max_objects = 10;
+/* positions in hundredths of a pixel ("super resolution", the device tree's
+ * super-resolution-factor=100): detected from the widths of the position fields, and from a
+ * position beyond the range; 1 = plain pixels */
+static uint32_t super_x = 1, super_y = 1;
+static uint32_t flip, swap_axes;          /* boot-args syna_flip / syna_swap */
 
 static unsigned
 syn_bits(const uint8_t *r, unsigned n, unsigned off, unsigned bits)
@@ -563,6 +545,33 @@ syn_bits(const uint8_t *r, unsigned n, unsigned off, unsigned bits)
 		done += take;
 	}
 	return out;
+}
+
+/*
+ * Positions in 1/100 pixel need wider fields than the range: 1440 x 100 takes 18 bits, 1440
+ * itself 11. A field more than wide enough for 50 times the range says so from the first touch
+ * on; syn_report() also notices a position beyond the range.
+ */
+static void
+syn_detect_super(void)
+{
+	super_x = super_y = 1;
+	for (unsigned i = 0; i + 1 < syn_config_len; i++) {
+		uint8_t c = syn_config[i];
+
+		if (c == 0x00 || c == 0x01 || c == 0x02 || c == 0x03 || c == 0x04)
+			continue;
+		if (c == 0x08 && syn_config[i + 1] < 32 && (1u << syn_config[i + 1]) > (syn_max_x + 1) * 50)
+			super_x = 100;
+		if (c == 0x09 && syn_config[i + 1] < 32 && (1u << syn_config[i + 1]) > (syn_max_y + 1) * 50)
+			super_y = 100;
+		i++;    /* its width */
+	}
+	if (super_x > 1 || super_y > 1) {
+		printf("synaptics: positions in 1/100 pixel (x %s, y %s), by the widths of their fields\n",
+		    super_x > 1 ? "yes" : "no", super_y > 1 ? "yes" : "no");
+		hakios_tl("tl: synaptics super-resolution x=%u y=%u\n", super_x, super_y);
+	}
 }
 
 static struct {
@@ -642,12 +651,34 @@ syn_report(const uint8_t *r, unsigned n)
 			break;
 	}
 	for (unsigned id = 0; id < SYN_MAX_OBJECTS; id++) {
-		uint32_t x, y;
+		uint32_t x, y, span_x, span_y;
 
 		if (status[id] < 1 || status[id] > 5)
 			continue;
-		x = xs[id] >= syn_max_x ? 65535 : xs[id] * 65535u / syn_max_x;
-		y = ys[id] >= syn_max_y ? 65535 : ys[id] * 65535u / syn_max_y;
+		hakios_touch_boost();       /* the thermal governor speeds up while a finger is down */
+		/* a position beyond the range says the positions are in 1/100 pixel */
+		if (xs[id] > syn_max_x + 1 && super_x == 1 && xs[id] <= (syn_max_x + 1) * 100) {
+			super_x = 100;
+			printf("synaptics: x positions are in 1/100 pixel\n");
+		}
+		if (ys[id] > syn_max_y + 1 && super_y == 1 && ys[id] <= (syn_max_y + 1) * 100) {
+			super_y = 100;
+			printf("synaptics: y positions are in 1/100 pixel\n");
+		}
+		span_x = (syn_max_x + 1) * super_x - 1;
+		span_y = (syn_max_y + 1) * super_y - 1;
+		x = xs[id] >= span_x ? 65535 : xs[id] * 65535u / span_x;
+		y = ys[id] >= span_y ? 65535 : ys[id] * 65535u / span_y;
+		if (swap_axes) {
+			uint32_t t = x;
+
+			x = y;
+			y = t;
+		}
+		if (flip & 1)
+			x = 65535 - x;
+		if (flip & 2)
+			y = 65535 - y;
 		if (!syn_contact[id].down) {
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
 			hakios_tl("tl: synaptics finger %u down %u,%u\n", id, x, y);
@@ -669,21 +700,128 @@ syn_report(const uint8_t *r, unsigned n)
 	}
 }
 
+/* reports turned off for coming too often; a reset turns them back on */
+static bool turned_off[256];
+static uint32_t per_second[256];        /* reports of each kind in the current second */
+static uint32_t keep;                   /* boot-arg syna_keep=1: leave the flooding reports on */
+static bool syn_reconfigure;            /* the chip has reset: ask it again how it reports */
+
+/* reset the chip hard (the vendor driver's reset: 10 ms held, 200 ms after) */
+static void
+syn_hard_reset(void)
+{
+	gpio_set(PIN_RESET, false);
+	sleep_ms(10);
+	gpio_set(PIN_RESET, true);
+	sleep_ms(200);
+}
+
+/* After a reset: the identify report, or ask for it. */
+static bool
+syn_find_chip(void)
+{
+	static uint8_t msg[GW_MAX];
+	uint8_t code = 0;
+	unsigned size = 0;
+	int e;
+	bool known = false;
+
+	for (unsigned r = 0; r < 100; r++) {
+		e = gw_read(&code, msg, &size);
+		if (!e && code == 0x10) {
+			known = true;
+			break;
+		}
+		sleep_ms(10);
+	}
+	printf("synaptics: first read e=%d code=%#x size=%u\n", e, code, size);
+	hakios_tl("tl: synaptics first read e=%d code=%#x size=%u\n", e, code, size);
+	if (!known) {
+		e = gw_command(2, NULL, 0, &code, msg, &size);
+		printf("synaptics: identify e=%d code=%#x size=%u\n", e, code, size);
+		hakios_tl("tl: synaptics identify e=%d code=%#x size=%u\n", e, code, size);
+	}
+	if (!e && code == 0x10 && size >= 24 && msg[1] == 1 && memcmp(msg + 2, "S3910", 5) == 0) {
+		uint32_t build = msg[18] | (uint32_t)msg[19] << 8 | (uint32_t)msg[20] << 16 | (uint32_t)msg[21] << 24;
+		unsigned adv = msg[22] | (unsigned)msg[23] << 8;
+
+		known = true;
+		printf("synaptics: S3910P TouchCom v1 app firmware build %u, max write %u\n", build, adv);
+		hakios_tl("tl: synaptics S3910P build %u maxwr %u\n", build, adv);
+	} else if (!e) {
+		printf("synaptics: unexpected identify payload (size %u, mode %#x)\n", size, size ? msg[1] : 0);
+	}
+	return known;
+}
+
+/* The application's numbers, its report configuration, and the reports to silence. */
+static bool
+syn_configure(void)
+{
+	static uint8_t msg[GW_MAX];
+	uint8_t code = 0, raw;
+	unsigned size = 0;
+	int e, e2;
+
+	e = gw_command(0x20, NULL, 0, &code, msg, &size);
+	printf("synaptics: app-info e=%d code=%#x size=%u\n", e, code, size);
+	hakios_tl("tl: synaptics app-info e=%d code=%#x size=%u\n", e, code, size);
+	if (e || size < 38)
+		return false;
+	syn_max_x = msg[32] | (unsigned)msg[33] << 8;
+	syn_max_y = msg[34] | (unsigned)msg[35] << 8;
+	{
+		unsigned mo = msg[36] | (unsigned)msg[37] << 8;
+
+		syn_max_objects = (mo && mo <= SYN_MAX_OBJECTS) ? mo : SYN_MAX_OBJECTS;
+	}
+	if (!syn_max_x)
+		syn_max_x = 1439;
+	if (!syn_max_y)
+		syn_max_y = 3199;
+	printf("synaptics: panel max %u x %u, %u objects\n", syn_max_x, syn_max_y, syn_max_objects);
+	hakios_tl("tl: synaptics panel %u x %u obj %u\n", syn_max_x, syn_max_y, syn_max_objects);
+	raw = 0xc0;
+	e2 = gw_command(6, &raw, 1, &code, msg, &size);
+	hakios_tl("tl: synaptics THP off e=%d code=%#x\n", e2, code);
+	raw = 0x23;
+	e2 = gw_command(6, &raw, 1, &code, msg, &size);
+	hakios_tl("tl: synaptics raw off e=%d code=%#x\n", e2, code);
+	e2 = gw_command(0x25, NULL, 0, &code, msg, &size);
+	hakios_tl("tl: synaptics descriptor e=%d code=%#x size=%u\n", e2, code, size);
+	for (unsigned o = 0; e2 == 0 && o < size && o < 128; o += 16)
+		hakios_tl("tl: synaptics desc+%u: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    o, msg[o], msg[o+1], msg[o+2], msg[o+3], msg[o+4], msg[o+5], msg[o+6], msg[o+7],
+		    msg[o+8], msg[o+9], msg[o+10], msg[o+11], msg[o+12], msg[o+13], msg[o+14], msg[o+15]);
+	syn_config_len = (e2 == 0 && size < sizeof(syn_config)) ? size : 0;
+	if (syn_config_len) {
+		memcpy(syn_config, msg, syn_config_len);
+		syn_detect_super();
+	}
+	raw = 0x11;
+	e2 = gw_command(5, &raw, 1, &code, msg, &size);
+	hakios_tl("tl: synaptics report-on e=%d code=%#x\n", e2, code);
+	/* a reset turns the chip's reports back to what they were: what the flood control has
+	 * turned off goes with it, and is turned off again if it floods again */
+	for (int i = 0; i < 256; i++)
+		turned_off[i] = false;
+	return e2 == 0 && syn_config_len != 0;
+}
+
 /* poll INT forever, decode 0x11 reports into /dev/hakios-touch */
 static void
-syn_worker(unsigned mx, unsigned my, unsigned mo)
+syn_worker(void)
 {
 	static uint8_t msg[GW_MAX];
 	uint8_t code = 0;
 	unsigned size = 0, idle = 0;
+	uint64_t second = micros_now(), status = second;
+	uint32_t messages = 0, touch_reports = 0, other = 0, bad = 0;
 
-	syn_max_x = mx ? mx : 1439;
-	syn_max_y = my ? my : 3199;
-	syn_max_objects = (mo && mo <= SYN_MAX_OBJECTS) ? mo : SYN_MAX_OBJECTS;
 	printf("synaptics: worker on: %u x %u, %u objects\n", syn_max_x, syn_max_y, syn_max_objects);
 	hakios_tl("tl: synaptics worker on %u x %u obj %u\n", syn_max_x, syn_max_y, syn_max_objects);
 	for (;;) {
-		sleep_ms(10);
+		sleep_us(poll_us);
 		if (gpio_get(PIN_INT)) {
 			if (++idle % 3000 == 0)
 				hakios_tl("tl: synaptics idle (INT high)\n");
@@ -694,14 +832,70 @@ syn_worker(unsigned mx, unsigned my, unsigned mo)
 			int e = gw_read(&code, msg, &size);
 			static unsigned anomalies;
 
-			if ((e || code != 0x11) && anomalies < 8) {
+			if (e == 11 || code == 0x10) {
+				/* a message that would not end, or an identify report in the middle of
+				 * a run: the chip wants a reset */
+				syn_reconfigure = true;
+			} else if (e && anomalies < 8) {
 				anomalies++;
+				bad++;
 				hakios_tl("tl: synaptics poll e=%d code=%#x size=%u\n", e, code, size);
 			}
-			if (e)
-				continue;
-			if (code == 0x11)
+			if (!e && code == 0x11) {
+				messages++;
+				touch_reports++;
 				syn_report(msg, size);
+			} else if (!e && code >= 0x10) {
+				messages++;
+				other++;
+				per_second[code]++;    /* counted for the flood control below */
+			}
+		}
+		if (syn_reconfigure) {
+			printf("synaptics: the chip has reset; asking it again how it reports\n");
+			hakios_tl("tl: synaptics chip reset; re-configuring\n");
+			for (unsigned id = 0; id < SYN_MAX_OBJECTS; id++) {
+				if (syn_contact[id].down) {
+					syn_contact[id].down = false;
+					hakios_touch_post(HAKIOS_TOUCH_UP, id, syn_contact[id].x, syn_contact[id].y);
+					hakios_tl("tl: synaptics finger %u up (reset)\n", id);
+				}
+			}
+			syn_reconfigure = false;
+			syn_hard_reset();
+			if (syn_find_chip() && syn_configure())
+				hakios_tl("tl: synaptics recovered\n");
+			else
+				hakios_tl("tl: synaptics recovery failed\n");
+		}
+		{
+			uint64_t now = micros_now();
+
+			if (now - second >= 1000000) {
+				second = now;
+				/* a report that floods: off, unless it is one this driver reads */
+				for (uint32_t c = 0x10; c < 256; c++) {
+					if (per_second[c] > 30 && c != 0x11 && !turned_off[c] && !keep) {
+						uint8_t report = (uint8_t)c;
+						int e = gw_command(6, &report, 1, &code, msg, &size);
+
+						turned_off[c] = true;
+						printf("synaptics: report %#x comes %u times a second; "
+						    "DISABLE_REPORT: %s\n", c, per_second[c], e ? "refused" : "ok");
+						hakios_tl("tl: synaptics flood %#x (%u/s) %s\n", c, per_second[c],
+						    e ? "refused" : "off");
+					}
+					per_second[c] = 0;
+				}
+			}
+			if (now - status >= 30000000) {
+				status = now;
+				printf("synaptics: so far %u messages (%u touch reports, %u other), "
+				    "%u bad; attention line %s\n", messages, touch_reports, other, bad,
+				    gpio_get(PIN_INT) ? "high" : "low");
+				hakios_tl("tl: synaptics stats msg=%u touch=%u other=%u bad=%u\n",
+				    messages, touch_reports, other, bad);
+			}
 		}
 	}
 }
@@ -776,84 +970,19 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 	sleep_ms(200);
 	printf("synaptics: reset done, reading TouchCom header\n");
 	hakios_tl("tl: synaptics reset done\n");
-	{
-		static uint8_t msg[GW_MAX], code = 0, h[4];
-		static unsigned size = 0;
-		int e;
-
-		printf("synaptics: post-reset levels: INT=%u MISO=%u AVDD io=%#x\n",
-		    gpio_get(PIN_INT) ? 1 : 0, gpio_get(PIN_MISO) ? 1 : 0, rd(GPIO_IO(PIN_AVDD)));
-		hakios_tl("tl: synaptics post-reset INT=%u MISO=%u\n",
-		    gpio_get(PIN_INT) ? 1 : 0, gpio_get(PIN_MISO) ? 1 : 0);
-		e = gw_read(&code, msg, &size);
-
-		for (unsigned r = 0; e == 2 && r < 100; r++) {
-			sleep_ms(10);
-			e = gw_read(&code, msg, &size);
-		}
-		printf("synaptics: first read e=%d code=%#x size=%u\n", e, code, size);
-		hakios_tl("tl: synaptics first read e=%d code=%#x size=%u\n", e, code, size);
-		if (!e && code != 0x10) {
-			e = gw_command(2, NULL, 0, &code, msg, &size);
-			printf("synaptics: identify e=%d code=%#x size=%u\n", e, code, size);
-			hakios_tl("tl: synaptics identify e=%d code=%#x size=%u\n", e, code, size);
-		}
-		if (!e && code == 0x10 && size >= 24 && msg[1] == 1 && memcmp(msg + 2, "S3910", 5) == 0) {
-			uint32_t build = msg[18] | (uint32_t)msg[19] << 8 | (uint32_t)msg[20] << 16 | (uint32_t)msg[21] << 24;
-			unsigned adv = msg[22] | (unsigned)msg[23] << 8;
-
-			printf("synaptics: S3910P TouchCom v1 app firmware build %u, max write %u\n", build, adv);
-			hakios_tl("tl: synaptics S3910P build %u maxwr %u\n", build, adv);
-			e = gw_command(0x20, NULL, 0, &code, msg, &size);
-			printf("synaptics: app-info e=%d code=%#x size=%u\n", e, code, size);
-			hakios_tl("tl: synaptics app-info e=%d code=%#x size=%u\n", e, code, size);
-			if (!e && size >= 38) {
-				unsigned mx = msg[32] | (unsigned)msg[33] << 8;
-				unsigned my = msg[34] | (unsigned)msg[35] << 8;
-				unsigned mo = msg[36] | (unsigned)msg[37] << 8;
-
-				printf("synaptics: panel max %u x %u, %u objects\n", mx, my, mo);
-				hakios_tl("tl: synaptics panel %u x %u obj %u\n", mx, my, mo);
-				{
-					uint8_t raw;
-					int e2;
-
-					raw = 0xc0;
-					e2 = gw_command(6, &raw, 1, &code, msg, &size);
-					hakios_tl("tl: synaptics THP off e=%d code=%#x\n", e2, code);
-					raw = 0x23;
-					e2 = gw_command(6, &raw, 1, &code, msg, &size);
-					hakios_tl("tl: synaptics raw off e=%d code=%#x\n", e2, code);
-					e2 = gw_command(0x25, NULL, 0, &code, msg, &size);
-					hakios_tl("tl: synaptics descriptor e=%d code=%#x size=%u\n", e2, code, size);
-					for (unsigned o = 0; e2 == 0 && o < size && o < 128; o += 16)
-						hakios_tl("tl: synaptics desc+%u: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-						    o, msg[o], msg[o+1], msg[o+2], msg[o+3], msg[o+4], msg[o+5], msg[o+6], msg[o+7],
-						    msg[o+8], msg[o+9], msg[o+10], msg[o+11], msg[o+12], msg[o+13], msg[o+14], msg[o+15]);
-					syn_config_len = (e2 == 0 && size < sizeof(syn_config)) ? size : 0;
-					if (syn_config_len)
-						memcpy(syn_config, msg, syn_config_len);
-					raw = 0x11;
-					e2 = gw_command(5, &raw, 1, &code, msg, &size);
-					hakios_tl("tl: synaptics report-on e=%d code=%#x\n", e2, code);
-					if (!e2 && syn_config_len)
-						syn_worker(mx, my, mo);
-					hakios_tl("tl: synaptics worker exited\n");
-				}
-			} else if (!e) {
-			printf("synaptics: unexpected identify payload (size %u, mode %#x)\n", size, size ? msg[1] : 0);
-		}
+	printf("synaptics: post-reset levels: INT=%u MISO=%u AVDD io=%#x\n",
+	    gpio_get(PIN_INT) ? 1 : 0, gpio_get(PIN_MISO) ? 1 : 0, rd(GPIO_IO(PIN_AVDD)));
+	hakios_tl("tl: synaptics post-reset INT=%u MISO=%u\n",
+	    gpio_get(PIN_INT) ? 1 : 0, gpio_get(PIN_MISO) ? 1 : 0);
+	if (syn_find_chip() && syn_configure()) {
+		syn_worker();
+		hakios_tl("tl: synaptics worker exited\n");
+	} else {
+		printf("synaptics: S3910P not answering (no identify report)\n");
+		hakios_tl("tl: synaptics no chip\n");
 	}
-	}
-	printf("synaptics: S3910P bit-bang bring-up pending (need GPIO-driven TouchCom, no GENI)\n");
 out:
 	thread_terminate(current_thread());
-}
-
-static void
-touch_setup(void)
-{
-	touch_ready = false;
 }
 
 void
@@ -862,14 +991,23 @@ hakios_synaptics_init(void)
 	uint32_t enabled = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled)
+	/* The one switch: touchscreen=1 (this tree's name, what preset=ios passes now).
+	 * syna_touch=1 is the reference port's name for it, kept as an accepted alias. */
+	if ((!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) &&
+	    (!PE_parse_boot_argn("syna_touch", &enabled, sizeof(enabled)) || !enabled))
 		return;
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
-	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
-	touch_setup();
+	PE_parse_boot_argn("syna_poll_us", &poll_us, sizeof(poll_us));
+	if (poll_us < 250 || poll_us > 100000)
+		poll_us = 8000;
+	PE_parse_boot_argn("syna_flip", &flip, sizeof(flip));
+	PE_parse_boot_argn("syna_swap", &swap_axes, sizeof(swap_axes));
+	PE_parse_boot_argn("syna_dump", &dump, sizeof(dump));
+	PE_parse_boot_argn("syna_keep", &keep, sizeof(keep));
+	PE_parse_boot_argn("syna_gap_us", &gap_us, sizeof(gap_us));
+	if (gap_us > 20000)
+		gap_us = 200;
 	/* probe thread always runs when asked: its prints survive (unlike init's) */
 	if (kernel_thread_start(probe_thread, NULL, &thread) == KERN_SUCCESS)
-		thread_deallocate(thread);
-	if (touch_ready && kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS)
 		thread_deallocate(thread);
 }

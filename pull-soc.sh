@@ -20,4 +20,10 @@ done
 for line in soc_adsp_mem=0x9df00000 soc_adsp_size=0x4680000 soc_epss=0x17d91000 soc_gmu=0x3d68000 soc_rscc=0x3d50000 soc_pdc=0xb280000 soc_gpucc=0x3d90000 soc_kgsl=0x3d00000 soc_kgsl_smmu=0x3da0000 soc_tsens=0xc229000 soc_tlmm=0xf000000 soc_arb_core=0xc400000 soc_arb_cnfg=0xc42d000 soc_arb_obs=0xc440000 soc_arb_chnls=0xc500000; do
   grep -q "^${line%%=*}=" "$DIR/soc.args" || echo "$line" >> "$DIR/soc.args"
 done
+# The audio DSP's device tree image (drivers/audio/hakios.adsp.c): q6_adsp_dtb_region@9de80000,
+# PAS id 0x24. Its size is the driver's default (0x80000, as the phone's tree has it), and the
+# IPCC's GIC line (SPI 229) is the same constant on both phones.
+for line in soc_adsp_dtb=0x9de80000 soc_pas_adsp_dtb=0x24; do
+  grep -q "^${line%%=*}=" "$DIR/soc.args" || echo "$line" >> "$DIR/soc.args"
+done
 echo "wrote $DIR/soc.args (tools/soc-args.py output + the hand-checked values above)"
